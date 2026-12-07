@@ -1,3 +1,18 @@
+### Unreleased
+
+ * Add cross-device sample-rate negotiation (`soundio_negotiate_sample_rates`,
+   `soundio_negotiate_streams_rates`) building a
+   `SoundIoResampleTable` with one row per device recording device, native
+   rate, negotiated target rate, resampling ratio, LCM, latency-bounded
+   LCM/GCD-aligned resampling points and drift state. Negotiation runs at
+   startup, is transactional, and covers coprime rates, devices that do not
+   support the target rate, mid-negotiation failure and occupied devices
+   (`SoundIoErrorOpeningDevice`).
+ * Add O(1) cumulative-frame observation and wall-clock drift measurement
+   (`soundio_resample_table_observe`,
+   `soundio_resample_table_measure_drift(_now)`). Updating once per second
+   keeps drift measurement overhead far below 1% of a one-hour recording.
+
 ### Version 1.1.0 (2016-01-31)
 
  * JACK: delete broken pause implementation. Previously, calling

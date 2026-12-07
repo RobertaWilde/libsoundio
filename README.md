@@ -44,6 +44,11 @@ the former. Features that only exist in some sound backends are exposed.
  * Detects which input device is default and which output device is default.
  * Ability to connect to multiple backends at once. For example you could have
    an ALSA device open and a JACK device open at the same time.
+ * Cross-device sample-rate negotiation at startup. The
+   `SoundIoResampleTable` records, per device, the native rate, the negotiated
+   target rate, the resampling ratio, the LCM/GCD-aligned resampling points
+   under a latency budget, and live drift. It handles coprime rates, devices
+   that reject the target rate, transactional failure and occupied devices.
  * Meticulously checks all return codes and memory allocations and uses
    meaningful error codes.
  * Exposes extra API that is only available on some backends. For example you
@@ -227,6 +232,53 @@ cd build-win64
 cmake .. -DCMAKE_TOOLCHAIN_FILE=/path/to/mxe/usr/x86_64-w64-mingw32.static/share/cmake/mxe-conf.cmake
 make
 ```
+
+### Cross-device sample-rate negotiation and drift
+
+Screen recording usually captures video at one clock and audio from a
+microphone or loopback device at another sample rate; even when the nominal
+rates match, the two hardware clocks drift apart, so A/V sync error grows
+linearly with recording time. Before opening any stream, negotiate one shared
+timeline rate and build a `SoundIoResampleTable`:
+
+```c
+struct SoundIoDevice *devices[] = {out_device, in_device};
+struct SoundIoResampleTable *table = NULL;
+int err = soundio_negotiate_sample_rates(
+        soundio, devices, 2, 48000, 0.050, &table);
+if (err) {
+    /* SoundIoErrorOpeningDevice: a device is busy; pick another and retry. */
+    return err;
+}
+```
+
+Each `table->entries[i]` is the required
+“device - sample rate - resampling ratio - drift” row: `device_sample_rate`
+is the native rate to open, `target_sample_rate` is the common compositing
+rate, `resample_ratio` is `target / device`, `rate_lcm` and
+`input/output_frames_per_point` describe the LCM/GCD-aligned resampling
+grid selected inside `max_latency_seconds`, and `drift_*` fields hold the
+measured drift. When `alignment_exact` is false (for example with coprime
+rates such as 44100 and 44099 against a 48000 target), carry a rational
+phase accumulator across the inexact points.
+
+The convenience helper `soundio_negotiate_streams_rates` builds the same
+table for an output/input stream pair and sets each stream's `sample_rate` to
+its native row rate; call it before `soundio_outstream_open` /
+`soundio_instream_open`.
+
+During recording, feed absolute frame counters once per second and measure
+drift against the monotonic clock:
+
+```c
+soundio_resample_table_observe(table, i, source_frames, target_frames);
+soundio_resample_table_measure_drift_now(table, i);
+/* table->entries[i].drift_seconds / drift_ppm drive A/V correction. */
+```
+
+Both calls are O(1), allocation-free and do not read the clock except the
+explicit drift call; the once-per-second cadence makes the total measurement
+cost for a one-hour recording far below the 1% overhead budget.
 
 ### Testing
 

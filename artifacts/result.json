@@ -1,0 +1,24 @@
+{
+  "uid": "72157",
+  "harness": "Codex CLI",
+  "snapshotUrl": "https://github.com/RobertaWilde/libsoundio/commit/ca75478828d7144e0b5d4e9e4625f1d0445e59e6",
+  "harnessVersion": "codex-cli 0.167.2",
+  "operatingSystem": "Ubuntu 26.04.1 LTS",
+  "operatingSystemCell": [
+    "MacOS/Linux"
+  ],
+  "outputDirectory": "/home/dev/feedback/uid72157",
+  "wslDistro": "Ubuntu-26.04",
+  "B": {
+    "success": true,
+    "side": "B",
+    "distro": "Ubuntu-26.04",
+    "sessionId": "01a24e81-0814-7253-9dab-1c30c3fd7c6a",
+    "turnId": "01a24e81-0823-7471-8bd0-76274b3c826f",
+    "commitSha": "5c9bddfb15db92412ec6b2820e7601566281de9f",
+    "commitUrl": "https://github.com/RobertaWilde/libsoundio/commit/5c9bddfb15db92412ec6b2820e7601566281de9f",
+    "remoteBranch": "72157-B",
+    "tracePath": "/home/dev/feedback/uid72157/artifacts/trace.jsonl",
+    "attempts": 6
+  }
+}

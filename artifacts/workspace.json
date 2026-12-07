@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid72157",
+  "B": "/home/dev/feedback/uid72157",
+  "sha": "ca75478828d7144e0b5d4e9e4625f1d0445e59e6",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "andrewrk",
+    "repo": "libsoundio",
+    "sha": "ca75478828d7144e0b5d4e9e4625f1d0445e59e6"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "libsoundio",
+    "cloneUrl": "https://github.com/RobertaWilde/libsoundio.git"
+  },
+  "at": "2026-12-07T18:30:09.422Z"
+}

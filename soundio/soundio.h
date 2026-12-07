@@ -10,6 +10,7 @@
 
 #include "endian.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 /// \cond
 #ifdef __cplusplus
@@ -918,6 +919,238 @@ SOUNDIO_EXPORT bool soundio_device_supports_sample_rate(struct SoundIoDevice *de
 /// `sample_rate`, rounding up.
 SOUNDIO_EXPORT int soundio_device_nearest_sample_rate(struct SoundIoDevice *device,
         int sample_rate);
+
+/// One row of a #SoundIoResampleTable: the negotiated contract for a single
+/// device in a cross-device recording or playback session.
+///
+/// The row records the device's native open rate (`device_sample_rate`), the
+/// shared timeline rate (`target_sample_rate`, the rate used when compositing
+/// audio with video), and the exact rational ratio
+/// `resample_ratio = target_sample_rate / device_sample_rate`. When the two
+/// rates are equal the ratio is exactly 1.0 and the stream needs no software
+/// resampling.
+///
+/// `rate_lcm` is the least common multiple of the two rates. The exact
+/// cross-device alignment period is `rate_lcm / (device_rate * target_rate)`,
+/// which simplifies to `1 / gcd(device_rate, target_rate)` seconds.
+/// `input_frames_per_point` and `output_frames_per_point` are the frame counts
+/// consumed/produced at one selected resampling point; when
+/// `resample_point_exact` is true the two counters land on the shared
+/// LCM/GCD grid and every device reaches an aligned boundary together. When
+/// the exact period exceeds the latency budget, the point is cut at the
+/// latency boundary and marked inexact; the caller must carry a rational
+/// phase accumulator across consecutive inexact points.
+///
+/// `device` is borrowed and stays owned by the caller (it must remain alive
+/// until the table is destroyed). `device_id` is a heap copy owned by the
+/// table and is valid until ::soundio_resample_table_destroy.
+///
+/// The drift fields are updated by ::soundio_resample_table_observe and
+/// ::soundio_resample_table_measure_drift. `drift_frames` is positive when
+/// the audio timeline runs ahead of the wall clock.
+struct SoundIoResampleTableEntry {
+    struct SoundIoDevice *device;
+    char *device_id;
+    enum SoundIoDeviceAim aim;
+
+    /// Sample rate at which the device stream is opened (a native rate).
+    int device_sample_rate;
+    /// Negotiated common rate; the timeline rate for A/V compositing.
+    int target_sample_rate;
+    /// `target_sample_rate / device_sample_rate`.
+    double resample_ratio;
+    /// Least common multiple of `device_sample_rate` and `target_sample_rate`.
+    int64_t rate_lcm;
+
+    /// Source (device) frames consumed between two resampling points.
+    int64_t input_frames_per_point;
+    /// Target-rate frames produced between two resampling points.
+    int64_t output_frames_per_point;
+    /// Wall duration of one resampling point in seconds.
+    double resample_point_seconds;
+    /// False when the exact LCM/GCD alignment period could not fit the
+    /// requested latency budget; use a rational phase accumulator.
+    bool resample_point_exact;
+
+    /// Cumulative source frames reported by the caller (absolute counter).
+    int64_t source_frames;
+    /// Cumulative target-rate frames reported by the caller. A negative value
+    /// passed to ::soundio_resample_table_observe means "derive from
+    /// source_frames and resample_ratio".
+    int64_t target_frames;
+    /// Measured drift in target-rate frames; positive means audio is ahead.
+    double drift_frames;
+    /// Measured drift expressed at the target rate, in seconds.
+    double drift_seconds;
+    /// Drift normalized by elapsed target frames, in parts per million.
+    double drift_ppm;
+};
+
+/// A negotiated "device - sample rate - resampling ratio - drift" table.
+///
+/// Build one table at recording startup, after device discovery and before
+/// opening any stream, via ::soundio_negotiate_sample_rates or
+/// ::soundio_negotiate_streams_rates. Rows are stable for the lifetime of the
+/// table and the table is not thread-safe: drive it from the single
+/// recording/control thread.
+///
+/// The size of this struct is not part of the API or ABI.
+struct SoundIoResampleTable {
+    /// Shared target rate for every row.
+    int target_sample_rate;
+    /// Number of rows (one per negotiated device).
+    int entry_count;
+    /// Rows indexed in the same order as the `devices` array passed to
+    /// ::soundio_negotiate_sample_rates.
+    struct SoundIoResampleTableEntry *entries;
+    /// Requested maximum interval between aligned resampling points (seconds).
+    double max_latency_seconds;
+    /// Selected duration between cross-device aligned resampling points.
+    double alignment_seconds;
+    /// False when the exact LCM/GCD alignment period did not fit
+    /// `max_latency_seconds`.
+    bool alignment_exact;
+    /// Internal state. Do not access.
+    void *priv;
+};
+
+/// Negotiate one common target sample rate for all `devices` and build a
+/// #SoundIoResampleTable.
+///
+/// Negotiation runs in three steps:
+///
+/// 1. Validate every device. A device with a non-zero `probe_error` is
+///    rejected with that error code (in particular
+///    #SoundIoErrorOpeningDevice means the device is busy/unopenable). No
+///    partial table is returned.
+/// 2. Choose the target rate. First look for a rate supported directly by
+///    every device, preferring rates close to `preferred_sample_rate`
+///    (considering the preferred rate itself, each device's current rate and
+///    every reported range endpoint). A direct common rate yields ratio-1
+///    rows and no software resampling. If no common rate exists and
+///    `preferred_sample_rate > 0`, that preferred rate becomes the target and
+///    each device is opened at its nearest native rate. With
+///    `preferred_sample_rate == 0` (automatic), the LCM of the native rates
+///    is used when it stays within the library's supported range; otherwise
+///    48000 Hz is the fallback.
+/// 3. Select resampling points on the LCM/GCD alignment grid under the
+///    latency constraint. For each row the exact base alignment period is
+///    `1 / gcd(target, device_rate)`; the selected point is the largest
+///    integer multiple of that period whose duration does not exceed
+///    `max_latency_seconds`. A zero or negative latency limit selects the
+///    base period itself. If the base period is already longer than the
+///    budget, rows use an inexact point at the latency boundary and the table
+///    flags `alignment_exact`/`resample_point_exact` as false.
+///
+/// The operation is transactional: on any failure `*out_table` is set to NULL
+/// and every allocation (including copied device ids and internal drift
+/// state) is freed. The caller may fix the problem (for example release a
+/// busy device) and retry with a new device list.
+///
+/// `soundio` is reserved for future backend-aware negotiation and may be
+/// NULL; the function only inspects the supplied `SoundIoDevice` objects.
+///
+/// Possible errors:
+/// * #SoundIoErrorInvalid - bad arguments (NULL output, empty device list,
+///   negative or out-of-range preferred rate, NaN latency).
+/// * #SoundIoErrorNoMem - allocation failure (also reported verbatim from a
+///   device `probe_error`).
+/// * #SoundIoErrorIncompatibleDevice - a device has no usable sample-rate
+///   ranges or no native rate near the target.
+/// * #SoundIoErrorOpeningDevice - a device failed to probe (for example it is
+///   occupied by another process).
+/// * Any other `SoundIoDevice::probe_error` of any device.
+SOUNDIO_EXPORT int soundio_negotiate_sample_rates(
+        struct SoundIo *soundio,
+        struct SoundIoDevice *const *devices,
+        int device_count,
+        int preferred_sample_rate,
+        double max_latency_seconds,
+        struct SoundIoResampleTable **out_table);
+
+/// Return the table row at `index`, or NULL when `table` is NULL or the index
+/// is out of range.
+SOUNDIO_EXPORT const struct SoundIoResampleTableEntry *soundio_resample_table_entry(
+        const struct SoundIoResampleTable *table, int index);
+
+/// Free a table returned by ::soundio_negotiate_sample_rates or
+/// ::soundio_negotiate_streams_rates. NULL is accepted.
+SOUNDIO_EXPORT void soundio_resample_table_destroy(struct SoundIoResampleTable *table);
+
+/// Startup convenience wrapper for an output/input stream pair (for example
+/// screen-capture playback plus microphone/line-in capture).
+///
+/// Builds a table exactly like ::soundio_negotiate_sample_rates for the two
+/// stream devices and then assigns each stream's `sample_rate` to the
+/// device-native rate of its row: `outstream->sample_rate` gets the output
+/// row's `device_sample_rate` and `instream->sample_rate` gets the input
+/// row's. Call this before opening either stream. When both devices support
+/// the negotiated target directly both streams run at the common rate;
+/// otherwise open at the assigned native rates and resample each non-matching
+/// stream to `table->target_sample_rate` using the row's ratio and point
+/// grid.
+///
+/// Both streams and their devices must be non-NULL, the output device must
+/// have aim #SoundIoDeviceAimOutput and the input device aim
+/// #SoundIoDeviceAimInput. On failure no stream fields are modified and
+/// `*out_table` (when provided) is set to NULL. If `out_table` is NULL the
+/// table is built only to configure the stream rates and is destroyed before
+/// returning.
+///
+/// Possible errors are the same as ::soundio_negotiate_sample_rates plus
+/// #SoundIoErrorInvalid for a wrong-aim or missing stream/device.
+SOUNDIO_EXPORT int soundio_negotiate_streams_rates(
+        struct SoundIoOutStream *outstream,
+        struct SoundIoInStream *instream,
+        int preferred_sample_rate,
+        double max_latency_seconds,
+        struct SoundIoResampleTable **out_table);
+
+/// Record cumulative frame counters for one table row.
+///
+/// `source_frames` and `target_frames` are absolute monotonic counters from
+/// the start of the recording (not per-buffer deltas). `source_frames` must
+/// be non-negative. Pass a negative `target_frames` to derive the target
+/// counter from `source_frames * resample_ratio` (useful when only the device
+/// clock is available). This function performs no clock read or allocation
+/// and is O(1), so it is safe to call after every buffer; for drift
+/// measurement the recommended cadence is once per second.
+///
+/// Possible errors:
+/// * #SoundIoErrorInvalid - NULL table, bad index or negative source frames.
+SOUNDIO_EXPORT int soundio_resample_table_observe(
+        struct SoundIoResampleTable *table,
+        int entry_index,
+        int64_t source_frames,
+        int64_t target_frames);
+
+/// Compute drift for one row against a caller-supplied monotonic timestamp
+/// in seconds (same time base as ::soundio_os_get_time or any CLOCK_MONOTONIC
+/// clock).
+///
+/// The first call for a row establishes the baseline (the current counters
+/// and timestamp) and reports zero drift. Every later call compares the
+/// observed growth of `target_frames` with the elapsed wall-clock duration
+/// multiplied by `table->target_sample_rate`:
+/// `drift_frames = (target_frames - target_start) - elapsed * target_rate`.
+/// The result is stored in the row's `drift_frames`, `drift_seconds` and
+/// `drift_ppm` fields. The update is O(1) with no allocation; calling it once
+/// per second over a one-hour recording costs a few thousand clock reads and
+/// arithmetic operations, i.e. far below the 1% overhead budget.
+///
+/// Possible errors:
+/// * #SoundIoErrorInvalid - NULL table, bad index or a timestamp before the
+///   baseline (non-monotonic clock).
+SOUNDIO_EXPORT int soundio_resample_table_measure_drift(
+        struct SoundIoResampleTable *table,
+        int entry_index,
+        double monotonic_time_seconds);
+
+/// Like ::soundio_resample_table_measure_drift but reads the library monotonic
+/// clock via ::soundio_os_get_time.
+SOUNDIO_EXPORT int soundio_resample_table_measure_drift_now(
+        struct SoundIoResampleTable *table,
+        int entry_index);
 
 
 
